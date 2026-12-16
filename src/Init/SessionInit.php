@@ -3,12 +3,13 @@ namespace GT\WebEngine\Init;
 
 use GT\Session\Session;
 use GT\Session\SessionSetup;
+use InvalidArgumentException;
 
 class SessionInit {
 	private Session $session;
 
 	/**
-	 * @param array<string, string> $currentCookieArray
+	 * @param array<string, mixed> $currentCookieArray
 	 * @SuppressWarnings("PHPMD.BooleanArgumentFlag")
 	 * @SuppressWarnings("PHPMD.ExcessiveParameterList")
 	 * @SuppressWarnings("PHPMD.Superglobals")
@@ -31,43 +32,66 @@ class SessionInit {
 		?SessionSetup $sessionSetup = null,
 		string|Session $sessionClass = Session::class,
 	) {
+		// Validate every externally supplied ID before PHP or the handler can use it.
+		// The session dependency also reads URL IDs directly when trans SID is enabled.
+		$this->validateSessionId($currentCookieArray[$name] ?? null);
+		if(!$useOnlyCookies || ($useTransSid && !$useCookies)) {
+			$this->validateSessionId($_GET[$name] ?? null);
+			$this->validateSessionId($_POST[$name] ?? null);
+		}
+		$this->validateSessionId(session_id() ?: null);
+
 		$originalCookie = $_COOKIE;
-		$_COOKIE = $currentCookieArray;
+		try {
+			$_COOKIE = $currentCookieArray;
 
-		$sessionConfig = [
-			"name" => $name,
-			"handler" => $handler,
-			"save_path" => $savePath,
-			"use_trans_sid" => $useTransSid,
-			"use_cookies" => $useCookies,
-			"cookie_lifetime" => $cookieLifetime,
-			"cookie_path" => $cookiePath,
-			"cookie_domain" => $cookieDomain,
-			"cookie_secure" => $cookieSecure,
-			"cookie_httponly" => $cookieHttpOnly,
-			"cookie_samesite" => $cookieSameSite,
-			"use_only_cookies" => $useOnlyCookies,
-			"use_strict_mode" => $useStrictMode,
-		];
+			$sessionConfig = [
+				"name" => $name,
+				"handler" => $handler,
+				"save_path" => $savePath,
+				"use_trans_sid" => $useTransSid,
+				"use_cookies" => $useCookies,
+				"cookie_lifetime" => $cookieLifetime,
+				"cookie_path" => $cookiePath,
+				"cookie_domain" => $cookieDomain,
+				"cookie_secure" => $cookieSecure,
+				"cookie_httponly" => $cookieHttpOnly,
+				"cookie_samesite" => $cookieSameSite,
+				"use_only_cookies" => $useOnlyCookies,
+				"use_strict_mode" => $useStrictMode,
+			];
 
-		$sessionId = $_COOKIE[$sessionConfig["name"]] ?? null;
-		$sessionSetup = $sessionSetup ?? new SessionSetup();
-		$sessionHandler = $sessionSetup->attachHandler($sessionConfig["handler"]);
+			$sessionId = $_COOKIE[$sessionConfig["name"]] ?? null;
+			$sessionSetup = $sessionSetup ?? new SessionSetup();
+			$sessionHandler = $sessionSetup->attachHandler($sessionConfig["handler"]);
 
-		if($sessionClass instanceof Session) {
-			$this->session = $sessionClass;
-		}
-		else {
+			if($sessionClass instanceof Session) {
+				$this->session = $sessionClass;
+			}
+			else {
 // @codeCoverageIgnoreStart
-			$this->session = new $sessionClass(
-				$sessionHandler,
-				$sessionConfig,
-				$sessionId,
-			);
+				$this->session = new $sessionClass(
+					$sessionHandler,
+					$sessionConfig,
+					$sessionId,
+				);
 // @codeCoverageIgnoreEnd
+			}
+		}
+		finally {
+			$_COOKIE = $originalCookie;
+		}
+	}
+
+	private function validateSessionId(mixed $id):void {
+		if($id === null) {
+			return;
 		}
 
-		$_COOKIE = $originalCookie;
+		// PHP session IDs allow letters, digits, commas and hyphens only.
+		if(!is_string($id) || preg_match('/\A[a-zA-Z0-9,-]{1,256}\z/', $id) !== 1) {
+			throw new InvalidArgumentException("Invalid session ID");
+		}
 	}
 
 	public function getSession():Session {

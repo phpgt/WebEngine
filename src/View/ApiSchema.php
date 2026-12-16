@@ -3,19 +3,22 @@ namespace GT\WebEngine\View;
 
 use GT\Http\Request;
 use GT\Input\Input;
+use GT\Json\JSONDecodeException;
+use GT\Json\JSONKvpObject;
 use GT\Json\JSONObject;
 use GT\Json\JSONObjectBuilder;
+use GT\Json\JSONPrimitive\JSONArrayPrimitive;
+use GT\Json\JSONPrimitive\JSONPrimitive;
 use GT\Json\Schema\ValidationError;
 use GT\Json\Schema\Validator;
 use GT\Routing\Assembly;
 use GT\Routing\Path\FileMatch\MagicFileMatch;
-use stdClass;
 use Throwable;
 
 /** A request-scoped contract selected from the matched endpoint's sibling file. */
 class ApiSchema {
 	private ?string $file = null;
-	private ?stdClass $document = null;
+	private ?JSONKvpObject $document = null;
 
 	public function __construct(Assembly $logicAssembly, string $extensions, bool $required) {
 		$endpoint = $this->endpoint($logicAssembly);
@@ -47,15 +50,20 @@ class ApiSchema {
 
 	private function loadDocument():void {
 		try {
-			$document = json_decode(file_get_contents($this->file), flags: JSON_THROW_ON_ERROR);
-			if(!$document instanceof stdClass || !isset($document->definitions) || !$document->definitions instanceof stdClass) {
+			$builder = new JSONObjectBuilder();
+			$document = $builder->fromFile($this->file);
+			if(!$document instanceof JSONKvpObject) {
 				throw $this->invalidSchema();
 			}
-			$builder = new JSONObjectBuilder();
+			$document = $builder->fromObject($document->asObject(), JSONKvpObject::class);
+			assert($document instanceof JSONKvpObject);
+			if($document->getObject("definitions") === null) {
+				throw $this->invalidSchema();
+			}
 			$metaSchema = $builder->fromAssociativeArray([
-				"\$ref" => $document->{'$schema'} ?? "http://json-schema.org/draft-07/schema#",
+				"\$ref" => $document->getString("\$schema") ?? "http://json-schema.org/draft-07/schema#",
 			]);
-			$result = (new Validator($metaSchema))->validate($builder->fromJsonDecoded($document));
+			$result = (new Validator($metaSchema))->validate($document);
 			if($result instanceof ValidationError) {
 				throw new ApiSchemaException(
 					"api-schema-invalid", "The endpoint API schema is invalid.", 500, $result->getErrorList(),
@@ -80,27 +88,34 @@ class ApiSchema {
 		foreach($request->getHeaders() as $name => $values) {
 			$headers[strtolower($name)] = implode(", ", $values);
 		}
-		$payload = (new JSONObjectBuilder())->fromJsonDecoded((object)[
-			"query" => (object)$input->getAll(Input::DATA_QUERYSTRING)->asArray(),
-			"body" => $this->requestBody($request, $input),
-			"headers" => (object)$headers,
-		]);
+		$builder = new JSONObjectBuilder();
+		$body = $this->requestBody($request, $input);
+		$payload = (new JSONKvpObject())
+			->with("query", $builder->fromJsonDecoded((object)$input->getAll(Input::DATA_QUERYSTRING)->asArray()))
+			->with("body", $body instanceof JSONPrimitive ? $body->getPrimitiveValue() : $body)
+			->with("headers", $builder->fromJsonDecoded((object)$headers));
 		$this->validate($definition, $payload, "request");
 	}
 
-	private function requestBody(Request $request, Input $input):mixed {
+	private function requestBody(Request $request, Input $input):JSONObject {
+		$builder = new JSONObjectBuilder();
 		$contentType = strtolower(trim(explode(";", $request->getHeaderLine("Content-Type"))[0]));
 		if($contentType !== "application/json" && !str_ends_with($contentType, "+json")) {
-			return (object)$input->getAll(Input::DATA_BODY)->asArray();
+			return $builder->fromJsonDecoded((object)$input->getAll(Input::DATA_BODY)->asArray());
 		}
 		$stream = $input->getStream();
 		$position = $stream->tell();
 		try {
 			$stream->rewind();
 			$body = $stream->getContents();
-			return $body === "" ? new stdClass() : json_decode($body, flags: JSON_THROW_ON_ERROR);
+			$payload = $body === "" ? new JSONKvpObject() : $builder->fromJsonString($body);
+			// The current builder represents empty arrays as objects; retain their JSON type.
+			if($payload instanceof JSONKvpObject && str_starts_with(ltrim($body), "[")) {
+				return (new JSONArrayPrimitive())->withPrimitiveValue([]);
+			}
+			return $payload;
 		}
-		catch(\JsonException) {
+		catch(JSONDecodeException) {
 			throw new ApiSchemaException(
 				"api-schema-request-invalid",
 				"Request does not match API schema.",
@@ -138,12 +153,12 @@ class ApiSchema {
 	}
 
 	private function hasDefinition(string $name):bool {
-		return $this->document !== null && property_exists($this->document->definitions, $name);
+		return $this->document?->getObject("definitions")?->contains($name) ?? false;
 	}
 
 	private function validate(string $definition, JSONObject $payload, string $direction):void {
 		// PHP.Gt/Json accepts object schemas; handle a selected boolean false explicitly.
-		if($this->document->definitions->{$definition} === false) {
+		if($this->document?->getObject("definitions")?->get($definition) === false) {
 			throw $this->mismatch($direction, ["/" => "Value is not allowed by this schema"]);
 		}
 		try {

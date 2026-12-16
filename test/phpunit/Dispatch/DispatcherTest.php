@@ -1530,6 +1530,42 @@ class DispatcherTest extends TestCase {
 		self::assertSame(200, $sut->generateResponse()->getStatusCode());
 	}
 
+	#[DataProvider("apiSchemaJsonBodies")]
+	public function testApiSchema_preservesJsonBodyTypes(string $json, string $type):void {
+		[$sut] = $this->createSchemaDispatcher([
+			"request" => ["properties" => ["body" => [
+				"type" => $type,
+				"const" => json_decode($json, flags: JSON_THROW_ON_ERROR),
+			]]],
+		], method: "POST", headers: ["Content-Type" => "application/json"], rawBody: $json);
+		self::assertSame(200, $sut->generateResponse()->getStatusCode());
+	}
+
+	public static function apiSchemaJsonBodies():array {
+		return [
+			"empty object" => ["{}", "object"],
+			"nested object" => ['{"nested":{"count":3}}', "object"],
+			"array" => ['[1,{"name":"Alice"},null]', "array"],
+			"empty array" => ["[]", "array"],
+			"empty array with whitespace" => [" [ \n ] ", "array"],
+			"integer" => ["3", "integer"],
+			"number" => ["1.5", "number"],
+			"string" => ['"Alice"', "string"],
+			"boolean" => ["false", "boolean"],
+			"null" => ["null", "null"],
+		];
+	}
+
+	#[DataProvider("apiSchemaInvalidDocuments")]
+	public function testApiSchema_rejectsInvalidDocumentStructure(string $json):void {
+		[$sut] = $this->createSchemaDispatcher($json, execute: false);
+		$this->assertSchemaFailure($sut, 500, "api-schema-invalid");
+	}
+
+	public static function apiSchemaInvalidDocuments():array {
+		return [["null"], ["false"], ["[]"], ["{}"], ['{"definitions":null}'], ['{"definitions":[]}'], ['{"definitions":false}']];
+	}
+
 	public function testApiSchema_malformedJsonIsClientFailure():void {
 		[$sut] = $this->createSchemaDispatcher(["request" => true], method: "POST", headers: ["Content-Type" => "application/json"], rawBody: '{broken', execute: false);
 		$this->assertSchemaFailure($sut, 400, "api-schema-request-invalid");

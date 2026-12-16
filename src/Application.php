@@ -22,6 +22,7 @@ use GT\WebEngine\Redirection\Redirect;
 use GT\WebEngine\Redirection\RedirectUri;
 use GT\WebEngine\Dispatch\Dispatcher;
 use GT\WebEngine\Dispatch\DispatcherFactory;
+use GT\WebEngine\Dispatch\HeaderManager;
 use GT\Config\Config;
 use GT\Config\ConfigFactory;
 use GT\Config\ConfigSection;
@@ -118,6 +119,9 @@ class Application {
 		$requestedPath = $this->getRequestedPath();
 		$redirectUri = $this->redirect->execute($requestedPath);
 		if($redirectUri) {
+			if($this->config->getString("security.default_headers")) {
+				$this->outputHeaders($redirectUri->code, []);
+			}
 			$this->debugLogger->log("requests", "Redirect rule matched", ["status" => $redirectUri->code]);
 			$this->logRedirect($redirectUri, $requestedPath);
 			return;
@@ -201,6 +205,9 @@ class Application {
 		$this->debugLogger->log("requests", "Handling request exception", ["exception" => get_class($throwable)]);
 		$this->sentryReporter?->report($throwable);
 		if ($errorScript = $this->config->getString('app.error_script')) {
+			if($this->config->getString("security.default_headers")) {
+				$this->outputHeaders(http_response_code() ?: StatusCode::OK, []);
+			}
 			$this->restoreGlobals();
 			require($errorScript);
 			return null;
@@ -726,6 +733,10 @@ class Application {
 
 	/** @param array<string, array<string>> $headers */
 	private function outputHeaders(int $statusCode, array $headers):void {
+		$defaults = $this->config->getString("security.default_headers") ?? "";
+		if($defaults !== "") {
+			$headers = (new HeaderManager())->applyDefaults($headers, $defaults, headers_list());
+		}
 		foreach($headers as $key => $value) {
 // TODO: Is this how multi-value headers should be set?
 			$valueString = implode(";", $value);

@@ -66,7 +66,7 @@ class ApiSchema {
 			$metaSchema = $builder->fromAssociativeArray([
 				"\$ref" => $document->getString("\$schema") ?? "http://json-schema.org/draft-07/schema#",
 			]);
-			$result = new Validator($metaSchema)->validate($document);
+			$result = (new Validator($metaSchema))->validate($document);
 
 			if($result instanceof ValidationError) {
 				throw new ApiSchemaException(
@@ -98,7 +98,7 @@ class ApiSchema {
 		$builder = new JSONObjectBuilder();
 		$body = $this->requestBody($request, $input);
 
-		$payload = new JSONKvpObject()
+		$payload = (new JSONKvpObject())
 			->with("query", $builder->fromJsonDecoded((object)$input->getAll(Input::DATA_QUERYSTRING)->asArray()))
 			->with("body", $body instanceof JSONPrimitive ? $body->getPrimitiveValue() : $body)
 			->with("headers", $builder->fromJsonDecoded((object)$headers));
@@ -123,7 +123,7 @@ class ApiSchema {
 			$payload = $body === "" ? new JSONKvpObject() : $builder->fromJsonString($body);
 			// The current builder represents empty arrays as objects; retain their JSON type.
 			if($payload instanceof JSONKvpObject && str_starts_with(ltrim($body), "[")) {
-				return new JSONArrayPrimitive()->withPrimitiveValue([]);
+				return (new JSONArrayPrimitive())->withPrimitiveValue([]);
 			}
 			return $payload;
 		}
@@ -150,7 +150,7 @@ class ApiSchema {
 		}
 
 		try {
-			$payload = new JSONObjectBuilder()->fromJsonString($json);
+			$payload = (new JSONObjectBuilder())->fromJsonString($json);
 		}
 		catch(Throwable) {
 			throw new ApiSchemaException("api-schema-response-invalid", "Response does not match API schema.", 500);
@@ -179,10 +179,10 @@ class ApiSchema {
 			throw $this->mismatch($direction, ["/" => "Value is not allowed by this schema"]);
 		}
 		try {
-			$schema = new JSONObjectBuilder()->fromAssociativeArray([
+			$schema = (new JSONObjectBuilder())->fromAssociativeArray([
 				"\$ref" => "file://" . $this->file . "#/definitions/$definition",
 			]);
-			$result = new Validator($schema)->validate($payload);
+			$result = (new Validator($schema))->validate($payload);
 		}
 		catch(Throwable $exception) {
 			throw $this->invalidSchema($exception);

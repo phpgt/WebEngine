@@ -53,17 +53,18 @@ class OutputBuffer {
 		$this->cleanBuffer();
 		if($this->buffer) {
 			if($this->debugToJavaScript) {
+				$buffer = json_encode(trim($this->buffer),
+					JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT
+					| JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR);
 				$html = <<<HTML
 				<script>
 				console.group("PHP.GT/WebEngine");
-				console.log(`%buffer%`);
+				console.log($buffer);
 				console.groupEnd();
 				</script>
 
 				HTML;
-				$buffer = trim($this->buffer);
-				$buffer = str_replace("`", "\\`", $buffer);
-				return str_replace("%buffer%", $buffer, $html);
+				return $html;
 			}
 		}
 

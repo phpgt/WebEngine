@@ -34,12 +34,12 @@ class SessionInit {
 	) {
 		// Validate every externally supplied ID before PHP or the handler can use it.
 		// The session dependency also reads URL IDs directly when trans SID is enabled.
-		self::validateSessionId($currentCookieArray[$name] ?? null);
+		$this->validateSessionId($currentCookieArray[$name] ?? null);
 		if(!$useOnlyCookies || ($useTransSid && !$useCookies)) {
-			self::validateSessionId($_GET[$name] ?? null);
-			self::validateSessionId($_POST[$name] ?? null);
+			$this->validateSessionId($_GET[$name] ?? null);
+			$this->validateSessionId($_POST[$name] ?? null);
 		}
-		self::validateSessionId(session_id() ?: null);
+		$this->validateSessionId(session_id() ?: null);
 
 		$originalCookie = $_COOKIE;
 		try {
@@ -83,7 +83,7 @@ class SessionInit {
 		}
 	}
 
-	private static function validateSessionId(mixed $id):void {
+	private function validateSessionId(mixed $id):void {
 		if($id === null) {
 			return;
 		}

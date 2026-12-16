@@ -23,12 +23,14 @@ use GT\WebEngine\Redirection\RedirectUri;
 use GT\WebEngine\Dispatch\Dispatcher;
 use GT\WebEngine\Dispatch\DispatcherFactory;
 use GT\WebEngine\Dispatch\HeaderManager;
+use GT\WebEngine\Dispatch\CorsPreflight;
 use GT\Config\Config;
 use GT\Config\ConfigFactory;
 use GT\Config\ConfigSection;
 use GT\Http\Request;
 use GT\Http\RequestFactory;
 use GT\Http\Response;
+use GT\Http\Header\ResponseHeaders;
 use GT\Http\Stream;
 use GT\Http\StatusCode;
 use GT\Csrf\HTMLDocumentProtector;
@@ -113,9 +115,12 @@ class Application {
 	}
 
 	public function start():void {
-// Before we start, we check if the current URI should be redirected. If it
-// should, we won't go any further into the lifecycle.
 		$this->debugLogger->log("requests", "Request lifecycle started");
+		if($this->handleCorsPreflight()) {
+			return;
+		}
+
+// Redirect checks follow CORS preflights so browser permission checks never redirect.
 		$requestedPath = $this->getRequestedPath();
 		$redirectUri = $this->redirect->execute($requestedPath);
 		if($redirectUri) {
@@ -187,6 +192,43 @@ class Application {
 		}
 
 		$this->finish($response);
+	}
+
+	private function handleCorsPreflight():bool {
+		if(!$this->config->getBool("security.cors_preflight")) {
+			return false;
+		}
+
+		$server = $this->globals["_SERVER"];
+		if(($server["REQUEST_METHOD"] ?? "") !== "OPTIONS"
+		|| !isset($server["HTTP_ORIGIN"], $server["HTTP_ACCESS_CONTROL_REQUEST_METHOD"])) {
+			return false;
+		}
+
+		$request = $this->requestFactory->createServerRequestFromGlobalState(
+			$server,
+			$this->globals["_FILES"],
+			$this->globals["_GET"],
+			$this->globals["_POST"],
+		);
+		assert($request instanceof Request);
+
+		$headers = new ResponseHeaders();
+		$headers->fromArray((new HeaderManager())->applyDefaults(
+			[],
+			$this->config->getString("security.default_headers") ?? "",
+		));
+		$response = (new CorsPreflight($headers))->createResponse($request);
+		if($response === null) {
+			return false;
+		}
+
+		$this->request = $request;
+		$this->timer->start();
+		$this->outputBuffer->start();
+		$this->finish($response);
+
+		return true;
 	}
 
 	private function createRedirect(?Redirect $redirect = null):Redirect {
@@ -261,13 +303,7 @@ class Application {
 			$response->getHeaders(),
 		);
 
-		if($this->shouldLogRedirectResponse($response)) {
-			$this->logInfoResponse(
-				$response->getStatusCode(),
-				$this->getLogContext($response)
-			);
-		}
-		elseif($this->shouldLogRequest($response)) {
+		if($this->shouldLogRedirectResponse($response) || $this->shouldLogRequest($response)) {
 			Log::info(
 				"HTTP " . $response->getStatusCode(),
 				$this->getLogContext($response),
@@ -635,7 +671,7 @@ class Application {
 			$this->globals["_SERVER"]["REMOTE_ADDR"] ?? "",
 		);
 		$context["location"] = $redirectUri->uri;
-		$this->logInfoResponse($redirectUri->code, $context);
+		Log::info("HTTP " . $redirectUri->code, $context);
 	}
 
 	private function shouldLogRedirectResponse(Response $response):bool {
@@ -724,11 +760,6 @@ class Application {
 		}
 
 		return $postBody;
-	}
-
-	/** @param array<string, mixed> $context */
-	private function logInfoResponse(int $statusCode, array $context):void {
-		Log::info("HTTP " . $statusCode, $context);
 	}
 
 	/** @param array<string, array<string>> $headers */

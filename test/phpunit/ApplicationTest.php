@@ -1900,6 +1900,80 @@ class ApplicationTest extends TestCase {
 	}
 
 
+	#[DataProvider("corsRequests")]
+	public function testStart_handlesOnlyEnabledCorsPreflights(
+		bool $enabled,
+		string $method,
+		array $headers,
+		int $expectedStatus,
+		bool $handledBeforeRouting,
+	):void {
+		$server = ["REQUEST_METHOD" => $method, "REQUEST_URI" => "/info", "HTTP_HOST" => "localhost"];
+		foreach($headers as $name => $value) {
+			$server["HTTP_" . strtoupper(str_replace("-", "_", $name))] = $value;
+		}
+		$request = (new RequestFactory())->createServerRequestFromGlobalState($server, [], [], []);
+		self::assertInstanceOf(ServerRequest::class, $request);
+
+		$redirect = $this->createMock(Redirect::class);
+		$redirect->expects($handledBeforeRouting ? self::never() : self::once())
+			->method("execute")
+			->willReturn(null);
+
+		$dispatcherFactory = $this->createMock(DispatcherFactory::class);
+		if($handledBeforeRouting) {
+			$dispatcherFactory->expects(self::never())->method("create");
+		}
+		else {
+			$dispatcher = $this->createStub(Dispatcher::class);
+			$dispatcher->method("generateResponse")->willReturn($this->createResponse(202));
+			$dispatcherFactory->expects(self::once())->method("create")->willReturn($dispatcher);
+		}
+
+		$sut = new Application(
+			config: $this->createTestConfig([
+				"security.cors_preflight" => $enabled,
+				"security.default_headers" => "Access-Control-Allow-Origin: https://api.horse; Access-Control-Allow-Methods: GET, POST; Access-Control-Allow-Headers: Authorization",
+				"logger.log_all_requests" => false,
+			]),
+			redirect: $redirect,
+			timer: $this->createStub(Timer::class),
+			outputBuffer: $this->createStub(OutputBuffer::class),
+			requestFactory: $this->createRequestFactory($request),
+			dispatcherFactory: $dispatcherFactory,
+			globalProtection: $this->createStub(Protection::class),
+			globals: ["_SERVER" => $server],
+		);
+		$originalStatus = http_response_code();
+
+		try {
+			$sut->start();
+
+			self::assertSame($expectedStatus, http_response_code());
+		}
+		finally {
+			http_response_code($originalStatus ?: StatusCode::OK);
+		}
+	}
+
+	public static function corsRequests():array {
+		$preflightHeaders = [
+			"Origin" => "https://api.horse",
+			"Access-Control-Request-Method" => "GET",
+			"Access-Control-Request-Headers" => "authorization",
+		];
+
+		return [
+			"allowed before slash redirect" => [true, "OPTIONS", $preflightHeaders, 204, true],
+			"denied origin" => [true, "OPTIONS", array_replace($preflightHeaders, ["Origin" => "https://other.example"]), 403, true],
+			"disabled" => [false, "OPTIONS", $preflightHeaders, 202, false],
+			"ordinary OPTIONS" => [true, "OPTIONS", [], 202, false],
+			"missing requested method" => [true, "OPTIONS", ["Origin" => "https://api.horse"], 202, false],
+			"missing origin" => [true, "OPTIONS", ["Access-Control-Request-Method" => "GET"], 202, false],
+			"ordinary GET" => [true, "GET", $preflightHeaders, 202, false],
+		];
+	}
+
 	private function createTestConfig(array $mockedValues):Config {
 		$sections = [];
 		foreach($mockedValues as $key => $value) {

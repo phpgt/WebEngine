@@ -55,20 +55,25 @@ class ApiSchema {
 			if(!$document instanceof JSONKvpObject) {
 				throw $this->invalidSchema();
 			}
+
 			$document = $builder->fromObject($document->asObject(), JSONKvpObject::class);
 			assert($document instanceof JSONKvpObject);
+
 			if($document->getObject("definitions") === null) {
 				throw $this->invalidSchema();
 			}
+
 			$metaSchema = $builder->fromAssociativeArray([
 				"\$ref" => $document->getString("\$schema") ?? "http://json-schema.org/draft-07/schema#",
 			]);
-			$result = (new Validator($metaSchema))->validate($document);
+			$result = new Validator($metaSchema)->validate($document);
+
 			if($result instanceof ValidationError) {
 				throw new ApiSchemaException(
 					"api-schema-invalid", "The endpoint API schema is invalid.", 500, $result->getErrorList(),
 				);
 			}
+
 			$this->document = $document;
 		}
 		catch(ApiSchemaException $exception) {
@@ -84,34 +89,41 @@ class ApiSchema {
 		if($definition === null) {
 			return;
 		}
+
 		$headers = [];
 		foreach($request->getHeaders() as $name => $values) {
 			$headers[strtolower($name)] = implode(", ", $values);
 		}
+
 		$builder = new JSONObjectBuilder();
 		$body = $this->requestBody($request, $input);
-		$payload = (new JSONKvpObject())
+
+		$payload = new JSONKvpObject()
 			->with("query", $builder->fromJsonDecoded((object)$input->getAll(Input::DATA_QUERYSTRING)->asArray()))
 			->with("body", $body instanceof JSONPrimitive ? $body->getPrimitiveValue() : $body)
 			->with("headers", $builder->fromJsonDecoded((object)$headers));
+
 		$this->validate($definition, $payload, "request");
 	}
 
 	private function requestBody(Request $request, Input $input):JSONObject {
 		$builder = new JSONObjectBuilder();
 		$contentType = strtolower(trim(explode(";", $request->getHeaderLine("Content-Type"))[0]));
+
 		if($contentType !== "application/json" && !str_ends_with($contentType, "+json")) {
 			return $builder->fromJsonDecoded((object)$input->getAll(Input::DATA_BODY)->asArray());
 		}
+
 		$stream = $input->getStream();
 		$position = $stream->tell();
+
 		try {
 			$stream->rewind();
 			$body = $stream->getContents();
 			$payload = $body === "" ? new JSONKvpObject() : $builder->fromJsonString($body);
 			// The current builder represents empty arrays as objects; retain their JSON type.
 			if($payload instanceof JSONKvpObject && str_starts_with(ltrim($body), "[")) {
-				return (new JSONArrayPrimitive())->withPrimitiveValue([]);
+				return new JSONArrayPrimitive()->withPrimitiveValue([]);
 			}
 			return $payload;
 		}
@@ -132,23 +144,28 @@ class ApiSchema {
 		$definition = $status >= 400 && $this->hasDefinition("response-error")
 			? "response-error"
 			: $this->definition("response", $method);
+
 		if($definition === null) {
 			return;
 		}
+
 		try {
-			$payload = (new JSONObjectBuilder())->fromJsonString($json);
+			$payload = new JSONObjectBuilder()->fromJsonString($json);
 		}
 		catch(Throwable) {
 			throw new ApiSchemaException("api-schema-response-invalid", "Response does not match API schema.", 500);
 		}
+
 		$this->validate($definition, $payload, "response");
 	}
 
 	private function definition(string $direction, string $method):?string {
 		$methodName = "$direction-" . strtolower($method);
+
 		if($this->hasDefinition($methodName)) {
 			return $methodName;
 		}
+
 		return $this->hasDefinition($direction) ? $direction : null;
 	}
 
@@ -157,19 +174,20 @@ class ApiSchema {
 	}
 
 	private function validate(string $definition, JSONObject $payload, string $direction):void {
-		// PHP.Gt/Json accepts object schemas; handle a selected boolean false explicitly.
+		// PHP.GT/Json accepts object schemas; handle a selected boolean false explicitly.
 		if($this->document?->getObject("definitions")?->get($definition) === false) {
 			throw $this->mismatch($direction, ["/" => "Value is not allowed by this schema"]);
 		}
 		try {
-			$schema = (new JSONObjectBuilder())->fromAssociativeArray([
+			$schema = new JSONObjectBuilder()->fromAssociativeArray([
 				"\$ref" => "file://" . $this->file . "#/definitions/$definition",
 			]);
-			$result = (new Validator($schema))->validate($payload);
+			$result = new Validator($schema)->validate($payload);
 		}
 		catch(Throwable $exception) {
 			throw $this->invalidSchema($exception);
 		}
+
 		if($result instanceof ValidationError) {
 			throw $this->mismatch($direction, $result->getErrorList());
 		}
@@ -186,6 +204,11 @@ class ApiSchema {
 	}
 
 	private function invalidSchema(?Throwable $previous = null):ApiSchemaException {
-		return new ApiSchemaException("api-schema-invalid", "The endpoint API schema is invalid.", 500, cause: $previous);
+		return new ApiSchemaException(
+			"api-schema-invalid",
+			"The endpoint API schema is invalid.",
+			500,
+			cause: $previous,
+		);
 	}
 }

@@ -2,6 +2,10 @@
 namespace GT\WebEngine\Test\Logic;
 
 require_once __DIR__ . "/../Fixture/TestAttribute.php";
+require_once __DIR__ . "/../Fixture/TestLogHandler.php";
+
+use GT\Logger\LogConfig;
+use GT\WebEngine\Test\Fixture\TestLogHandler;
 
 use GT\WebEngine\Logic\LogicExecutor;
 use GT\WebEngine\Logic\LogicProjectNamespace;
@@ -12,9 +16,17 @@ use PHPUnit\Framework\TestCase;
 
 class LogicExecutorTest extends TestCase {
 	private string $tmpDir;
+	private array $loggerState = [];
 
 	protected function setUp():void {
 		parent::setUp();
+		foreach(["handlers", "handlerMinLevels", "handlerMaxLevels", "defaultHandlerLevel"] as $name) {
+			$property = new \ReflectionProperty(LogConfig::class, $name);
+			$this->loggerState[$name] = $property->getValue();
+			$property->setValue(null, $name === "defaultHandlerLevel" ? "DEBUG" : []);
+		}
+		TestLogHandler::$records = [];
+		LogConfig::addHandler(new TestLogHandler());
 		$this->tmpDir = getcwd() . "/test/phpunit/tmplogic" . uniqid();
 		mkdir($this->tmpDir, recursive: true);
 		new LogicStreamHandler()->setup();
@@ -22,6 +34,10 @@ class LogicExecutorTest extends TestCase {
 
 	protected function tearDown():void {
 		$this->deleteDir($this->tmpDir);
+		foreach($this->loggerState as $name => $value) {
+			(new \ReflectionProperty(LogConfig::class, $name))->setValue(null, $value);
+		}
+		TestLogHandler::$records = [];
 		parent::tearDown();
 	}
 
@@ -155,6 +171,57 @@ class LogicExecutorTest extends TestCase {
 		$invoked = iterator_to_array($sut->invoke($assembly, "go"), false);
 
 		self::assertSame([], $invoked);
+	}
+
+	public function testHandlerMethodRestrictions():void {
+		$cases = [
+			["", ["POST"], ["GET", "POST", "PUT", "DELETE", "HEAD"]],
+			['#[AllowGetMethod]', ["GET", "POST"], ["GET", "POST"]],
+			['#[AllowMethod("GET", "POST")]', ["GET", "POST"], ["GET", "POST"]],
+			['#[AllowMethod("put")]', ["PUT"], ["PUT"]],
+			['#[AllowMethod]', [], []],
+			['#[BlockMethod("get", "HEAD")]', ["POST"], ["POST", "PUT", "DELETE"]],
+			['#[BlockMethod("POST")]', [], ["GET", "PUT", "DELETE", "HEAD"]],
+			['#[AllowMethod("GET", "POST"), BlockMethod("GET")]', ["POST"], ["POST"]],
+			['#[AllowGetMethod, BlockMethod("POST")]', ["GET"], ["GET"]],
+		];
+		foreach(["function", "class", "wrapped"] as $style) {
+			foreach(["go", "go_before", "go_after", "do_save"] as $name) {
+				foreach($cases as [$attribute, $doMethods, $goMethods]) {
+					foreach(["GET", "POST", "PUT", "DELETE", "HEAD"] as $method) {
+						$relativePath = $this->createLogicFile(uniqid("action") . ".php", "<?php\n");
+						$namespace = (string)new LogicProjectNamespace($relativePath, "Example\\App");
+						$handler = "$attribute function $name():void {}";
+						if($style === "class") {
+							[$namespace, $className] = $this->splitClassName($namespace);
+							$handler = "class $className { $attribute public function $name():void {} }";
+						}
+						$declaration = $style === "wrapped" ? "" : "namespace $namespace;\n";
+						$imports = "use GT\\WebEngine\\Logic\\{AllowMethod, BlockMethod, AllowGetMethod};\n";
+						file_put_contents(getcwd() . "/" . $relativePath, "<?php\n$declaration$imports$handler\n");
+						$assembly = new Assembly();
+						$assembly->add($relativePath);
+						$expected = in_array($method, $name === "do_save" ? $doMethods : $goMethods, true);
+						$injector = $this->createMock(Injector::class);
+						$injector->expects(self::exactly($expected ? 1 : 0))->method("invoke");
+						$sut = new LogicExecutor("Example\\App", $injector, requestMethod: $method);
+						TestLogHandler::$records = [];
+						$invoked = iterator_to_array($sut->invoke($assembly, $name), false);
+						$shouldWarn = !$expected && $name === "do_save";
+						self::assertCount($shouldWarn ? 1 : 0, TestLogHandler::$records);
+						if($shouldWarn) {
+							$record = TestLogHandler::$records[0];
+							self::assertSame("WARNING", $record["level"]);
+							self::assertSame($method, $record["context"]["method"]);
+							self::assertSame($doMethods, $record["context"]["allowed_methods"]);
+							self::assertStringContainsString($name, $record["context"]["handler"]);
+							self::assertStringEndsWith($relativePath, $record["context"]["file"]);
+						}
+						self::assertCount($expected ? 1 : 0, $invoked, "$style $name $method $attribute");
+					}
+				}
+			}
+		}
 	}
 
 	private function createLogicFile(string $name, string $contents):string {

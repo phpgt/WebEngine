@@ -2,18 +2,23 @@
 namespace GT\WebEngine\Logic;
 
 use Generator;
+use GT\Logger\Log;
 use GT\WebEngine\Debug\DebugLogger;
 use GT\Routing\Assembly;
 use GT\Routing\LogicStream\LogicStreamNamespace;
 use GT\Routing\LogicStream\LogicStreamWrapper;
 use GT\ServiceContainer\Injector;
+use ReflectionAttribute;
 use ReflectionFunction;
+use ReflectionFunctionAbstract;
+use ReflectionMethod;
 
 class LogicExecutor {
 	public function __construct(
 		private string $appNamespace,
 		private Injector $injector,
 		private ?DebugLogger $debugLogger = null,
+		private string $requestMethod = "GET",
 	) {
 	}
 
@@ -45,7 +50,7 @@ class LogicExecutor {
 			$functionReference = "$file::$name()";
 
 			if($instance) {
-				if(method_exists($instance, $name)) {
+				if(method_exists($instance, $name) && $this->canInvoke(new ReflectionMethod($instance, $name))) {
 					$this->debugLogger?->log("logic", "Invoking logic method", ["file" => $file, "method" => $name]);
 					$this->injector->invoke(
 						$instance,
@@ -65,8 +70,11 @@ class LogicExecutor {
 
 				foreach($fnReferenceArray as $fnReference) {
 					if(function_exists($fnReference)) {
-						$this->debugLogger?->log("logic", "Invoking logic function", ["file" => $file, "function" => $name]);
 						$refFunction = new ReflectionFunction($fnReference);
+						if(!$this->canInvoke($refFunction)) {
+							continue;
+						}
+						$this->debugLogger?->log("logic", "Invoking logic function", ["file" => $file, "function" => $name]);
 						foreach($refFunction->getAttributes() as $refAttr) {
 							$functionReference .= "#";
 							$functionReference .= $refAttr->getName();
@@ -100,6 +108,43 @@ class LogicExecutor {
 	}
 	// phpcs:enable Generic.Metrics.CyclomaticComplexity.TooHigh
 	// phpcs:enable Generic.Metrics.NestingLevel.TooHigh
+
+	private function canInvoke(ReflectionFunctionAbstract $function):bool {
+		$method = strtoupper($this->requestMethod);
+		$isAction = str_starts_with(strtolower($function->getShortName()), "do_");
+		$blockedMethods = [];
+
+		foreach($function->getAttributes(BlockMethod::class, ReflectionAttribute::IS_INSTANCEOF) as $attribute) {
+			array_push($blockedMethods, ...$attribute->newInstance()->methods);
+		}
+
+		$allowAttributes = $function->getAttributes(AllowMethod::class, ReflectionAttribute::IS_INSTANCEOF);
+		$allowedMethods = $allowAttributes ? [] : ($isAction ? ["POST"] : null);
+
+		foreach($allowAttributes as $attribute) {
+			array_push($allowedMethods, ...$attribute->newInstance()->methods);
+		}
+		if($allowedMethods !== null) {
+			$allowedMethods = array_values(array_diff($allowedMethods, $blockedMethods));
+		}
+
+		$allowed = !in_array($method, $blockedMethods, true)
+			&& ($allowedMethods === null || in_array($method, $allowedMethods, true));
+
+		if(!$allowed && $isAction) {
+			Log::warning("Action handler skipped because the HTTP method is not allowed", [
+				"handler" => $function instanceof ReflectionMethod
+					? $function->getDeclaringClass()->getName() . "::" . $function->getName()
+					: $function->getName(),
+				"file" => $function->getFileName(),
+				"method" => $method,
+				"allowed_methods" => $allowedMethods,
+				"blocked_methods" => $blockedMethods,
+			]);
+		}
+
+		return $allowed;
+	}
 
 	private function loadLogicFile(string $file):void {
 		// If the target file already declares a namespace, load it directly.

@@ -31,6 +31,7 @@
 		"phpgt/filecache": "^1.2",
 		"phpgt/http": "^1.3.5",
 		"phpgt/input": "^1.3",
+		"phpgt/json": "^2.2",
 		"phpgt/logger": "^1.0",
 		"phpgt/promise": "^2.4",
 		"phpgt/protectedglobal": "^2.0",

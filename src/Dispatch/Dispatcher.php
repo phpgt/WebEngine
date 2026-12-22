@@ -253,6 +253,7 @@ class Dispatcher {
 			$appNamespace,
 			$this->injector,
 			$this->debugLogger,
+			$this->request->getMethod(),
 		);
 		$this->viewStreamer = $viewStreamer ?? new ViewStreamer();
 		$this->headerManager = $headerManager ?? new HeaderManager();

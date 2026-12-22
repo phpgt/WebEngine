@@ -31,7 +31,7 @@ class OutputBufferTest extends TestCase {
 		self::assertNull($sut->debugOutput());
 	}
 
-	public function testDebugOutput_returnsScriptWithEscapedBackticks_andTrimApplied(): void {
+	public function testDebugOutput_returnsScriptWithJsonString_andTrimApplied(): void {
 		$obStart = function() {};
 		$raw = "  Hello `there`  \n"; // leading/trailing whitespace and a backtick
 		$obGetCleanValues = [$raw];
@@ -42,8 +42,28 @@ class OutputBufferTest extends TestCase {
 		self::assertNotNull($html);
 		self::assertStringContainsString('<script>', $html);
 		self::assertStringContainsString('console.group("PHP.GT/WebEngine")', $html);
-		$expectedBuffer = str_replace('`', '\\`', trim($raw));
-		self::assertStringContainsString($expectedBuffer, $html);
+		self::assertStringContainsString('console.log("Hello `there`");', $html);
+	}
+
+	public function testDebugOutput_encodesUntrustedOutputAsString(): void {
+		$raw = '${alert(1)} ` \\ " ' . "\n"
+			. '</script><script>alert(2)</script><!-- & \' ';
+		$sut = new OutputBuffer(true, function() {}, fn() => $raw);
+		$sut->start();
+		$html = $sut->debugOutput();
+		self::assertNotNull($html);
+		self::assertSame(1, substr_count($html, '</script>'));
+		self::assertStringNotContainsString('<script>alert', $html);
+		self::assertStringContainsString('\\u003C', $html);
+		self::assertSame(1, preg_match('/console\\.log\\((.*)\\);/', $html, $matches));
+		self::assertSame(trim($raw), json_decode($matches[1], true, flags: JSON_THROW_ON_ERROR));
+		self::assertStringStartsWith('"', $matches[1]);
+	}
+
+	public function testDebugOutput_substitutesInvalidUtf8(): void {
+		$sut = new OutputBuffer(true, function() {}, fn() => "Invalid: \xFF");
+		$sut->start();
+		self::assertStringContainsString('console.log("Invalid: \\ufffd");', $sut->debugOutput());
 	}
 
 	public function testCleanBuffer_accumulatesAndNormalisesNull(): void {

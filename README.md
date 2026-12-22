@@ -37,6 +37,7 @@ Features at a glance
 + HTML templates
 + Database organisation
 + Create web pages or web services (APIs) with the same code structure
++ [Automatic API request and response validation](API-SCHEMA.md) using optional JSON Schema contracts
 + Preconfigured client-side build steps (SCSS, ES6, etc.)
 + Strong separation of concerns over PHP, HTML, SQL, JavaScript, CSS
 + Preconfigured PHPUnit and Behat test environment

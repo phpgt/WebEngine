@@ -63,6 +63,14 @@ class DispatcherTest extends TestCase {
 	}
 
 	protected function tearDown():void {
+		$this->removeRoutingFixture();
+
+		foreach($this->apiSchemaFiles as $file) {
+			unlink($file);
+		}
+		foreach($this->apiSchemaDirectories as $directory) {
+			rmdir($directory);
+		}
 		$this->resetLoggerState();
 		parent::tearDown();
 	}
@@ -1406,6 +1414,385 @@ class DispatcherTest extends TestCase {
 		finally {
 			http_response_code($originalStatus ?: StatusCode::OK);
 		}
+	}
+
+	public function testGenerateResponse_apiSchema_missingOptionalSchemaAllowsExistingEndpoint():void {
+		[$sut, $stream] = $this->createSchemaDispatcher(null);
+		self::assertSame(200, $sut->generateResponse()->getStatusCode());
+		self::assertSame('{"ok":true}', trim((string)$stream));
+	}
+
+	public function testGenerateResponse_apiSchema_missingRequiredSchemaFailsBeforeLogic():void {
+		[$sut, $stream] = $this->createSchemaDispatcher(null, required: true, execute: false);
+		$this->assertSchemaFailure($sut, 500, "api-schema-required");
+		self::assertSame("", (string)$stream);
+	}
+
+	#[DataProvider("apiSchemaExtensions")]
+	public function testGenerateResponse_apiSchema_validatesEachConfiguredExtension(string $extension):void {
+		[$sut] = $this->createSchemaDispatcher(["request" => false], extension: $extension, execute: false);
+		$this->assertSchemaFailure($sut, 400, "api-schema-request-invalid");
+	}
+
+	public static function apiSchemaExtensions():array {
+		return [["json"], ["schema.json"], ["jsonschema"], ["contract"]];
+	}
+
+	public function testGenerateResponse_apiSchema_genericRequestValidatesQueryBodyAndHeaders():void {
+		$schema = ["type" => "object", "required" => ["query", "body", "headers"], "properties" => [
+			"query" => ["type" => "object", "required" => ["page"], "properties" => ["page" => ["const" => "1"]]],
+			"body" => ["type" => "object", "required" => ["name"], "properties" => ["name" => ["const" => "Alice"]]],
+			"headers" => ["type" => "object", "required" => ["authorization"], "properties" => ["authorization" => ["const" => "Bearer token"]]],
+		]];
+		[$sut] = $this->createSchemaDispatcher(["request" => $schema], method: "POST", query: ["page" => "1"], body: ["name" => "Alice"], headers: ["Authorization" => "Bearer token"]);
+		self::assertSame(200, $sut->generateResponse()->getStatusCode());
+	}
+
+	#[DataProvider("apiSchemaMethods")]
+	public function testGenerateResponse_apiSchema_methodRequestReplacesGenericAndResponseFallsBack(string $method):void {
+		[$sut] = $this->createSchemaDispatcher([
+			"request" => false, "request-" . strtolower($method) => true,
+			"response" => ["type" => "object", "required" => ["ok"]],
+		], method: $method);
+		self::assertSame(200, $sut->generateResponse()->getStatusCode());
+	}
+
+	public static function apiSchemaMethods():array {
+		return [["GET"], ["POST"], ["PUT"], ["PATCH"], ["DELETE"], ["OPTIONS"], ["HEAD"]];
+	}
+
+	public function testGenerateResponse_apiSchema_requestFailureDoesNotRunAnyLogic():void {
+		[$sut, $stream] = $this->createSchemaDispatcher(["request" => ["properties" => ["body" => ["required" => ["name"]]]]], execute: false);
+		$error = $this->assertSchemaFailure($sut, 400, "api-schema-request-invalid");
+		self::assertArrayHasKey("/body/name", $error["errors"]);
+		self::assertSame("", (string)$stream);
+	}
+
+	public function testGenerateResponse_apiSchema_invalidResponseIsNeverStreamed():void {
+		[$sut, $stream] = $this->createSchemaDispatcher(["response" => ["required" => ["missing"]]]);
+		$error = $this->assertSchemaFailure($sut, 500, "api-schema-response-invalid");
+		self::assertArrayNotHasKey("errors", $error);
+		self::assertSame("", (string)$stream);
+	}
+
+	public function testGenerateResponse_apiSchema_methodResponseReplacesGeneric():void {
+		[$sut] = $this->createSchemaDispatcher(["response" => false, "response-post" => true], method: "POST");
+		self::assertSame(200, $sut->generateResponse()->getStatusCode());
+	}
+
+	public function testGenerateResponse_apiSchema_errorCallbackIsValidatedBeforeFinishing():void {
+		[$sut, $stream] = $this->createSchemaDispatcher(["response-error" => false], documentError: true);
+		$this->assertSchemaFailure($sut, 500, "api-schema-response-invalid");
+		self::assertSame("", (string)$stream);
+	}
+
+	public function testGenerateResponse_apiSchema_validErrorUsesErrorDefinition():void {
+		[$sut, $stream] = $this->createSchemaDispatcher([
+			"response" => false, "response-error" => ["required" => ["error"]],
+		], documentError: true);
+		self::assertSame(409, $sut->generateResponse()->getStatusCode());
+		self::assertSame('{"error":"Conflict"}', trim((string)$stream));
+	}
+
+	public function testGenerateResponse_apiSchema_relativeReferencesResolveFromOriginalDocument():void {
+		[$sut] = $this->createSchemaDispatcher([
+			"request" => ["\$ref" => "shared.json#/definitions/empty-request"],
+			"response" => ["\$ref" => "#/definitions/result"],
+			"result" => ["required" => ["ok"]],
+		]);
+		$directory = dirname($this->apiSchemaFiles[0]);
+		$this->writeApiSchemaFile("$directory/shared.json", json_encode(["definitions" => ["empty-request" => ["type" => "object"]]]));
+		self::assertSame(200, $sut->generateResponse()->getStatusCode());
+	}
+
+	public function testGenerateResponse_apiSchema_malformedSchemaIsServerFailure():void {
+		[$sut] = $this->createSchemaDispatcher("{broken", execute: false);
+		$this->assertSchemaFailure($sut, 500, "api-schema-invalid");
+	}
+
+	public function testGenerateResponse_apiSchema_invalidSchemaKeywordIsServerFailure():void {
+		[$sut] = $this->createSchemaDispatcher(["request" => ["type" => "not-a-type"]], execute: false);
+		$this->assertSchemaFailure($sut, 500, "api-schema-invalid");
+	}
+
+	public function testGenerateResponse_apiSchema_unresolvedReferenceIsServerFailure():void {
+		[$sut] = $this->createSchemaDispatcher(["request" => ["\$ref" => "missing.json"]], execute: false);
+		$this->assertSchemaFailure($sut, 500, "api-schema-invalid");
+	}
+
+	public function testGenerateResponse_apiSchema_jsonBodyPreservesTypesAndStreamPosition():void {
+		[$sut] = $this->createSchemaDispatcher(["request" => ["properties" => ["body" => ["type" => "object", "required" => ["count"], "properties" => ["count" => ["type" => "integer"]]]]]],
+			method: "PUT", headers: ["Content-Type" => "application/json; charset=utf-8"], rawBody: '{"count":3}');
+		self::assertSame(200, $sut->generateResponse()->getStatusCode());
+	}
+
+	#[DataProvider("apiSchemaJsonBodies")]
+	public function testGenerateResponse_apiSchema_preservesJsonBodyTypes(string $json, string $type):void {
+		[$sut] = $this->createSchemaDispatcher([
+			"request" => ["properties" => ["body" => [
+				"type" => $type,
+				"const" => json_decode($json, flags: JSON_THROW_ON_ERROR),
+			]]],
+		], method: "POST", headers: ["Content-Type" => "application/json"], rawBody: $json);
+		self::assertSame(200, $sut->generateResponse()->getStatusCode());
+	}
+
+	public static function apiSchemaJsonBodies():array {
+		return [
+			"empty object" => ["{}", "object"],
+			"nested object" => ['{"nested":{"count":3}}', "object"],
+			"array" => ['[1,{"name":"Alice"},null]', "array"],
+			"empty array" => ["[]", "array"],
+			"empty array with whitespace" => [" [ \n ] ", "array"],
+			"integer" => ["3", "integer"],
+			"number" => ["1.5", "number"],
+			"string" => ['"Alice"', "string"],
+			"boolean" => ["false", "boolean"],
+			"null" => ["null", "null"],
+		];
+	}
+
+	#[DataProvider("apiSchemaInvalidDocuments")]
+	public function testGenerateResponse_apiSchema_rejectsInvalidDocumentStructure(string $json):void {
+		[$sut] = $this->createSchemaDispatcher($json, execute: false);
+		$this->assertSchemaFailure($sut, 500, "api-schema-invalid");
+	}
+
+	public static function apiSchemaInvalidDocuments():array {
+		return [["null"], ["false"], ["[]"], ["{}"], ['{"definitions":null}'], ['{"definitions":[]}'], ['{"definitions":false}']];
+	}
+
+	public function testGenerateResponse_apiSchema_malformedJsonIsClientFailure():void {
+		[$sut] = $this->createSchemaDispatcher(["request" => true], method: "POST", headers: ["Content-Type" => "application/json"], rawBody: '{broken', execute: false);
+		$this->assertSchemaFailure($sut, 400, "api-schema-request-invalid");
+	}
+
+	public function testGenerateResponse_apiSchema_optionalDirectionsAreIndependent():void {
+		[$sut] = $this->createSchemaDispatcher(["response" => true], method: "PUT");
+		self::assertSame(200, $sut->generateResponse()->getStatusCode());
+	}
+
+	public function testGenerateResponse_apiSchema_extensionOrderIsDeterministic():void {
+		[$sut] = $this->createSchemaDispatcher(["request" => true], extension: "json");
+		$file = substr($this->apiSchemaFiles[0], 0, -5) . ".schema.json";
+		$this->writeApiSchemaFile($file, json_encode(["definitions" => ["request" => false]]));
+		self::assertSame(200, $sut->generateResponse()->getStatusCode());
+	}
+
+	/** @var list<string> */
+	private array $apiSchemaFiles = [];
+	/** @var list<string> */
+	private array $apiSchemaDirectories = [];
+
+	private function writeApiSchemaFile(string $file, string $content):void {
+		file_put_contents($file, $content);
+		$this->apiSchemaFiles[] = $file;
+	}
+
+	/** @return array{Dispatcher, Stream} */
+	private function createSchemaDispatcher(
+		array|string|null $definitions,
+		string $method = "GET",
+		bool $required = false,
+		string $extension = "schema.json",
+		bool $execute = true,
+		array $query = [],
+		array $body = [],
+		array $headers = [],
+		?string $rawBody = null,
+		bool $documentError = false,
+	):array {
+		$directory = sys_get_temp_dir() . "/webengine-schema-" . bin2hex(random_bytes(8));
+		mkdir($directory);
+		$this->apiSchemaDirectories[] = $directory;
+		if($definitions !== null) {
+			$this->writeApiSchemaFile("$directory/endpoint.$extension", is_string($definitions) ? $definitions : json_encode([
+				"\$schema" => "http://json-schema.org/draft-07/schema#", "definitions" => $definitions,
+			], JSON_THROW_ON_ERROR));
+		}
+		$config = $this->createConfig();
+		// A separate mock avoids replacing the helper's default stubs.
+		$schemaConfig = $this->createStub(Config::class);
+		$schemaConfig->method("getString")->willReturnCallback(fn(string $key) => $key === "view.api_schema_extension" ? "json,schema.json,jsonschema,contract" : $config->getString($key));
+		$schemaConfig->method("getBool")->willReturnCallback(fn(string $key) => $key === "view.api_schema_required" ? $required : $config->getBool($key));
+		$schemaConfig->method("getInt")->willReturnCallback($config->getInt(...));
+		$request = new Request($method === "PATCH" ? "POST" : $method, new Uri("https://example.test/endpoint/"), new \GT\Http\Header\RequestHeaders($headers));
+		if($method === "PATCH") {
+			$request = $this->createConfiguredStub(Request::class, ["getMethod" => "PATCH", "getUri" => new Uri("https://example.test/endpoint/"), "getHeaders" => [], "getHeaderLine" => ""]);
+		}
+		$stream = new Stream();
+		$document = new JSONDocument();
+		$bodyPath = "php://memory";
+		if($rawBody !== null) {
+			$bodyPath = "$directory/body";
+			$this->writeApiSchemaFile($bodyPath, $rawBody);
+		}
+		$input = new Input($query, $body, bodyPath: $bodyPath, requestMethod: $method);
+		$executor = $this->createMock(LogicExecutor::class);
+		$executor->expects($execute ? self::atLeastOnce() : self::never())->method("invoke")->willReturnCallback(function($assembly, $phase) use ($document, $documentError, $input, $rawBody):\Generator {
+			if($phase === "go") {
+				if($rawBody !== null) {
+					self::assertSame(0, $input->getStream()->tell());
+					self::assertSame($rawBody, $input->getStream()->getContents());
+				}
+				if($documentError) {
+					$document->error("Conflict", 409);
+				}
+				else {
+					$document->set("ok", true);
+				}
+			}
+			if(false) {
+				yield "";
+			}
+		});
+		$modelInit = $this->createConfiguredStub(ViewModelInit::class, ["getViewModelProcessor" => null]);
+		$sut = $this->createDispatcher(config: $schemaConfig, request: $request, input: $input, viewModelInit: $modelInit,
+			view: new JSONView($stream), viewModel: $document,
+			logicAssembly: $this->createAssembly("$directory/endpoint.php"), logicExecutor: $executor,
+			viewStreamer: new ViewStreamer());
+		return [$sut, $stream];
+	}
+
+	private function assertSchemaFailure(Dispatcher $sut, int $status, string $code):array {
+		$response = $sut->generateResponse();
+		self::assertSame($status, $response->getStatusCode());
+		self::assertSame("application/json", $response->getHeaderLine("Content-Type"));
+		$error = json_decode((string)$response->getBody(), true, flags: JSON_THROW_ON_ERROR);
+		self::assertSame($code, $error["code"]);
+		return $error;
+	}
+
+	#[DataProvider("schemaEndpointPaths")]
+	#[\PHPUnit\Framework\Attributes\RunInSeparateProcess]
+	#[\PHPUnit\Framework\Attributes\PreserveGlobalState(false)]
+	public function testGenerateResponse_usesMatchedEndpointSchema(string $uri, string $endpoint):void {
+		$sut = $this->createRoutedSchemaDispatcher($uri, $endpoint);
+
+		$response = $sut->generateResponse();
+
+		self::assertSame(200, $response->getStatusCode(), (string)$response->getBody());
+		self::assertSame('{"value":"ok"}', trim((string)$response->getBody()));
+		self::assertFileExists("executed");
+	}
+
+	/** @return array<string, array{string, string}> */
+	public static function schemaEndpointPaths():array {
+		return [
+			"simple" => ["/endpoint/", "api/endpoint"],
+			"index" => ["/endpoint/", "api/endpoint/index"],
+			"dynamic" => ["/people/alice/", "api/people/@person"],
+			"root index" => ["/", "api/index"],
+		];
+	}
+
+	#[\PHPUnit\Framework\Attributes\RunInSeparateProcess]
+	#[\PHPUnit\Framework\Attributes\PreserveGlobalState(false)]
+	public function testGenerateResponse_invalidRequestStopsCommonAndEndpointLogic():void {
+		$sut = $this->createRoutedSchemaDispatcher("/endpoint/", "api/endpoint", value: "wrong");
+
+		$response = $sut->generateResponse();
+
+		self::assertSame(400, $response->getStatusCode());
+		self::assertSame("api-schema-request-invalid", json_decode((string)$response->getBody())->code);
+		self::assertFileDoesNotExist("executed");
+	}
+
+	#[\PHPUnit\Framework\Attributes\RunInSeparateProcess]
+	#[\PHPUnit\Framework\Attributes\PreserveGlobalState(false)]
+	public function testGenerateResponse_invalidSchemaResponseIsReplaced():void {
+		$sut = $this->createRoutedSchemaDispatcher("/endpoint/", "api/endpoint", expectedResponseValue: "wrong");
+
+		$response = $sut->generateResponse();
+
+		self::assertSame(500, $response->getStatusCode());
+		self::assertSame([
+			"error" => "Response does not match API schema.",
+			"code" => "api-schema-response-invalid",
+		], json_decode((string)$response->getBody(), true));
+	}
+
+	private ?string $routingDirectory = null;
+	private ?string $originalRoutingDirectory = null;
+
+	private function createRoutedSchemaDispatcher(
+		string $uri,
+		string $endpoint,
+		string $value = "ok",
+		string $expectedResponseValue = "ok",
+	):Dispatcher {
+		$this->originalRoutingDirectory = getcwd();
+		$this->routingDirectory = sys_get_temp_dir() . "/webengine-schema-routing-" . bin2hex(random_bytes(8));
+		$directory = $this->routingDirectory;
+		$root = dirname(__DIR__, 3);
+		mkdir("$directory/" . dirname($endpoint), recursive: true);
+
+		$commonLogic = <<<'PHP_FIXTURE'
+<?php
+function go_before():void {
+	file_put_contents("executed", "yes");
+}
+PHP_FIXTURE;
+		$endpointLogic = <<<'PHP_FIXTURE'
+<?php
+use GT\Json\Schema\JSONDocument;
+
+function go(JSONDocument $document):void {
+	$document->set("value", "ok");
+}
+PHP_FIXTURE;
+		file_put_contents("$directory/config.ini", "[app]\nnamespace=SchemaRoutingFixture\n[view]\napi_schema_required=true\n");
+		file_put_contents("$directory/api/_common.php", $commonLogic);
+		file_put_contents("$directory/$endpoint.php", $endpointLogic);
+		file_put_contents("$directory/$endpoint.schema.json", json_encode([
+			"\$schema" => "http://json-schema.org/draft-07/schema#",
+			"definitions" => [
+				"request-post" => ["properties" => ["body" => ["properties" => ["value" => ["const" => "ok"]]]]],
+				"response" => ["properties" => ["value" => ["const" => $expectedResponseValue]]],
+			],
+		], JSON_THROW_ON_ERROR));
+		symlink("$root/vendor", "$directory/vendor");
+
+		$config = \GT\Config\ConfigFactory::createForProject($directory, "$root/config.default.ini");
+		chdir($directory);
+
+		$sessionInit = $this->createStub(SessionInit::class);
+		$sessionInit->method("getSession")->willReturn($this->createStub(Session::class));
+
+		return new Dispatcher(
+			$config,
+			new Request("POST", new Uri("https://example.test$uri"), new \GT\Http\Header\RequestHeaders(["Accept" => "application/json"])),
+			["_GET" => [], "_POST" => ["value" => $value], "_FILES" => [], "_COOKIE" => [], "_SERVER" => []],
+			static fn() => null,
+			sessionInit: $sessionInit,
+		);
+	}
+
+	private function removeRoutingFixture():void {
+		if($this->routingDirectory === null) {
+			return;
+		}
+
+		chdir($this->originalRoutingDirectory);
+		$directory = $this->routingDirectory;
+		if(is_link("$directory/vendor")) {
+			unlink("$directory/vendor");
+		}
+
+		$iterator = new \RecursiveIteratorIterator(
+			new \RecursiveDirectoryIterator($directory, \FilesystemIterator::SKIP_DOTS),
+			\RecursiveIteratorIterator::CHILD_FIRST,
+		);
+		foreach($iterator as $file) {
+			if($file->isDir()) {
+				rmdir($file->getPathname());
+			}
+			else {
+				unlink($file->getPathname());
+			}
+		}
+
+		rmdir($directory);
 	}
 
 	private function createComponentProcessor(HTMLDocument $viewModel, string ...$names):ViewModelProcessor {

@@ -46,6 +46,8 @@ use GT\WebEngine\Logic\LogicExecutor;
 use GT\WebEngine\Logic\LogicStreamHandler;
 use GT\WebEngine\Logic\ViewModelProcessor;
 use GT\WebEngine\Service\ContainerFactory;
+use GT\WebEngine\View\ApiSchema;
+use GT\WebEngine\View\ApiSchemaException;
 use GT\WebEngine\View\HTMLView;
 use GT\WebEngine\View\JSONView;
 use GT\WebEngine\View\NullView;
@@ -80,6 +82,7 @@ class Dispatcher {
 	private ?ViewModelProcessor $viewModelProcessor;
 	private BaseRouter $router;
 	private ?SessionInit $sessionInit = null;
+	private ?ApiSchema $apiSchema = null;
 	private Assembly $logicAssembly;
 	private Assembly $viewAssembly;
 	private LogicExecutor $logicExecutor;
@@ -276,7 +279,13 @@ class Dispatcher {
 			throw new HttpNotFound();
 		}
 
-		$this->processResponse();
+		try {
+			$this->processResponse();
+		}
+		catch(ApiSchemaException $exception) {
+			$this->response = $this->createApiSchemaErrorResponse($exception);
+			return $this->response;
+		}
 
 		if(!$this->response->getStatusCode()) {
 			$this->response = $this->response->withStatus(StatusCode::OK);
@@ -534,6 +543,7 @@ class Dispatcher {
 				);
 			}
 
+			$this->validateApiResponse();
 			$this->debugLogger->log("views", "Streaming prepared view", ["view" => get_class($this->view)]);
 			$this->viewStreamer->stream($this->view, $this->viewModel);
 			$this->debugLogger->log("views", "View streaming completed");
@@ -656,6 +666,14 @@ class Dispatcher {
 		$firstThrowable = $errorThrowable;
 
 		try {
+			if(!$errorThrowable && $this->view instanceof JSONView) {
+				$this->apiSchema = new ApiSchema(
+					$this->logicAssembly,
+					$this->config->getString("view.api_schema_extension") ?: "json,schema.json,jsonschema",
+					$this->config->getBool("view.api_schema_required") ?? false,
+				);
+				$this->apiSchema->validateRequest($this->request, $this->input);
+			}
 			$dynamicPath = $this->serviceContainer->get(DynamicPath::class);
 
 			$this->viewModelProcessor?->processDynamicPath(
@@ -716,6 +734,7 @@ class Dispatcher {
 			$this->applyResponseHeaders();
 			$this->prepareViewModelForStreaming();
 
+			$this->validateApiResponse();
 			$this->debugLogger->log("views", "Streaming prepared view", ["view" => get_class($this->view)]);
 			$this->viewStreamer->stream($this->view, $this->viewModel);
 			$this->debugLogger->log("views", "View streaming completed");
@@ -731,6 +750,35 @@ class Dispatcher {
 		}
 	}
 	// phpcs:enable Generic.Metrics.CyclomaticComplexity.TooHigh
+
+	private function validateApiResponse():void {
+		if($this->viewModel instanceof JSONDocument) {
+			$this->apiSchema?->validateResponse(
+				$this->request->getMethod(),
+				(string)$this->viewModel,
+				$this->response->getStatusCode(),
+			);
+		}
+	}
+
+	private function createApiSchemaErrorResponse(ApiSchemaException $exception):Response {
+		if($exception->getHttpCode() >= 500) {
+			Log::error($exception->errorCode, $this->getLogContext() + [
+				"schema_errors" => $exception->errors,
+				"cause" => $exception->cause?->getMessage(),
+			]);
+		}
+		$error = ["error" => $exception->getMessage(), "code" => $exception->errorCode];
+		if($exception->getHttpCode() < 500) {
+			$error["errors"] = $exception->errors;
+		}
+		$body = new Stream();
+		$body->write(json_encode($error, JSON_THROW_ON_ERROR) . "\n");
+		$response = new Response(null, null, $this->request);
+		return $response->withStatus($exception->getHttpCode())
+			->withHeader("Content-Type", "application/json")
+			->withBody($body);
+	}
 
 	private function deferLogicFailure(Throwable $throwable, ?Throwable $firstThrowable):Throwable {
 		if($throwable instanceof ResponseInterrupt) {
